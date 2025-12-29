@@ -36,6 +36,8 @@
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "std_srvs/srv/empty.hpp"
 #include "sl_lidar.h"
+#include <thread>
+#include <chrono>
 
 #ifndef _countof
 #define _countof(_Array) (int)(sizeof(_Array) / sizeof(_Array[0]))
@@ -87,12 +89,20 @@ public:
             return;
         }
 
+        if (!print_device_info()) {
+            RCLCPP_ERROR(this->get_logger(), "Failed to print device info");
+            return;
+        }
+
         if (!check_device_health()) {
             RCLCPP_ERROR(this->get_logger(), "LIDAR device health check failed");
             return;
         }
 
         start_scan_motor();
+        
+        // Wait for motor to start up like SDK does
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         
         scan_timer = this->create_wall_timer(
             std::chrono::milliseconds(100),
@@ -112,47 +122,77 @@ public:
 private:
     bool connect_lidar()
     {
-        auto opt_baudrate = serial_baudrate;
-        sl::Result<sl::IChannel*> channel = *sl::createSerialPortChannel(serial_port, opt_baudrate);
-        if (!channel) {
-            RCLCPP_ERROR(this->get_logger(), "Failed to create serial port channel");
-            return false;
-        }
-
-        if (drv->connect(channel.value) != SL_RESULT_OK) {
+        // Use exact same connection logic as SDK
+        sl::IChannel* _channel = (*sl::createSerialPortChannel(serial_port, serial_baudrate));
+        if (SL_IS_OK((drv)->connect(_channel))) {
+            // Try to get device info to verify connection like SDK does
+            sl_lidar_response_device_info_t devinfo;
+            auto op_result = drv->getDeviceInfo(devinfo);
+            
+            if (SL_IS_OK(op_result)) {
+                RCLCPP_INFO(this->get_logger(), "Connected to LIDAR");
+                return true;
+            } else {
+                RCLCPP_ERROR(this->get_logger(), "Failed to verify connection with getDeviceInfo");
+                return false;
+            }
+        } else {
             RCLCPP_ERROR(this->get_logger(), "Failed to connect to LIDAR");
             return false;
         }
+    }
 
-        RCLCPP_INFO(this->get_logger(), "Connected to LIDAR");
+    bool print_device_info()
+    {
+        sl_lidar_response_device_info_t devinfo;
+        auto result = drv->getDeviceInfo(devinfo);
+        
+        if (result != SL_RESULT_OK) {
+            RCLCPP_ERROR(this->get_logger(), "Failed to get device info");
+            return false;
+        }
+
+        // Print device information exactly like SDK does
+        printf("SLAMTEC LIDAR S/N: ");
+        for (int pos = 0; pos < 16; ++pos) {
+            printf("%02X", devinfo.serialnum[pos]);
+        }
+        printf("\n");
+        
+        printf("Firmware Ver: %d.%02d\n", 
+               devinfo.firmware_version >> 8, devinfo.firmware_version & 0xFF);
+        printf("Hardware Rev: %d\n", (int)devinfo.hardware_version);
+
         return true;
     }
 
     bool check_device_health()
     {
-        sl_lidar_response_device_health_t health_info;
-        auto result = drv->getHealth(health_info);
+        // Use exact same health check logic as SDK
+        sl_lidar_response_device_health_t healthinfo;
+        auto op_result = drv->getHealth(healthinfo);
         
-        if (result != SL_RESULT_OK) {
-            RCLCPP_ERROR(this->get_logger(), "Failed to get device health");
+        if (SL_IS_OK(op_result)) { // Use SDK macro like original
+            RCLCPP_INFO(this->get_logger(), "SLAMTEC Lidar health status : %d", healthinfo.status);
+            if (healthinfo.status == SL_LIDAR_STATUS_ERROR) {
+                RCLCPP_ERROR(this->get_logger(), "Error, slamtec lidar internal error detected. Please reboot the device to retry.");
+                // Enable the following code if you want slamtec lidar to be reboot by software
+                // drv->reset();
+                return false;
+            } else {
+                return true;
+            }
+        } else {
+            RCLCPP_ERROR(this->get_logger(), "Error, cannot retrieve the lidar health code: %x", op_result);
             return false;
         }
-
-        if (health_info.status != SL_LIDAR_STATUS_OK) {
-            RCLCPP_WARN(this->get_logger(), "LIDAR health status: %d", health_info.status);
-            if (health_info.status == SL_LIDAR_STATUS_ERROR) {
-                RCLCPP_ERROR(this->get_logger(), "LIDAR internal error detected");
-                return false;
-            }
-        }
-
-        return true;
     }
 
     void start_scan_motor()
     {
         drv->setMotorSpeed();
-        auto result = drv->startScan(false, true);
+        // Use same parameters as SDK: startScan(0,1) -> startScan(false, true)
+        auto result = drv->startScan(0, 1);
         if (result != SL_RESULT_OK) {
             RCLCPP_ERROR(this->get_logger(), "Failed to start scan");
         }
@@ -160,17 +200,19 @@ private:
 
     void scan_timer_callback()
     {
-        size_t count = 8192;
+        // Use exact same data grabbing logic as SDK
         sl_lidar_response_measurement_node_hq_t nodes[8192];
+        size_t count = _countof(nodes); // Use SDK macro
         
-        auto result = drv->grabScanDataHq(nodes, count);
-        if (result != SL_RESULT_OK) {
-            RCLCPP_WARN(this->get_logger(), "Failed to grab scan data");
-            return;
+        auto op_result = drv->grabScanDataHq(nodes, count);
+        
+        if (SL_IS_OK(op_result)) { // Use SDK macro
+            drv->ascendScanData(nodes, count); // SDK calls this - CRITICAL!
+            auto start_scan_time = this->now();
+            publishScan(nodes, count, start_scan_time);
+        } else {
+            RCLCPP_WARN(this->get_logger(), "Failed to grab scan data: %x", op_result);
         }
-
-        auto start_scan_time = this->now();
-        publishScan(nodes, count, start_scan_time);
     }
 
     void publishScan(sl_lidar_response_measurement_node_hq_t* nodes, size_t node_count, rclcpp::Time start)
